@@ -10,6 +10,15 @@ on:
         required: true
         default: 'main'
 
+# id-token lets the job sign in to Google Cloud without a stored key
+permissions:
+  contents: read
+  id-token: write
+
+concurrency:
+  group: deploy-demo
+  cancel-in-progress: false
+
 env:
   GCP_PROJECT_ID: ${{ secrets.GCP_PROJECT_ID }}
   GCR_HOSTNAME: us-central1-docker.pkg.dev
@@ -17,6 +26,9 @@ env:
   DOMAIN: ${{ secrets.DOMAIN }}
   IMAGE_TAG: ${{ github.sha }}
   BACKEND_URL: http://backend:8000
+  DEPLOY_DIR: /opt/trove/deploy
+  INSTANCE: ${{ secrets.DEPLOY_INSTANCE_NAME }}
+  ZONE: ${{ secrets.GCP_ZONE }}
 
 jobs:
   deploy:
@@ -30,10 +42,13 @@ jobs:
         with:
           ref: ${{ github.event.inputs.deploy_ref || github.ref }}
 
+      # Keyless sign-in (Workload Identity Federation). Google only accepts
+      # tokens issued for the main branch of this repository.
       - id: 'auth'
         uses: 'google-github-actions/auth@v2'
         with:
-          credentials_json: '${{ secrets.GCP_SA_KEY }}'
+          workload_identity_provider: ${{ secrets.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ secrets.GCP_SERVICE_ACCOUNT }}
 
       - name: Set up gcloud CLI
         uses: google-github-actions/setup-gcloud@v2
@@ -60,67 +75,42 @@ jobs:
                     ${{ env.GCR_HOSTNAME }}/${{ env.GCP_PROJECT_ID }}/${{ env.REPO_NAME }}/trove-backend:latest
           docker push ${{ env.GCR_HOSTNAME }}/${{ env.GCP_PROJECT_ID }}/${{ env.REPO_NAME }}/trove-backend:latest
 
-      - name: Clean up remote deploy directory
-        uses: google-github-actions/ssh-compute@v0
-        with:
-          instance_name: ${{ secrets.DEPLOY_INSTANCE_NAME }}
-          zone: ${{ secrets.GCP_ZONE }}
-          ssh_private_key: ${{ secrets.DEPLOY_SSH_KEY }}
-          command: |
-            rm -rf ~/deploy/*
-            mkdir -p ~/deploy/
+      - name: Assemble deployment files
+        env:
+          DEPLOY_EMAIL: ${{ secrets.DEPLOY_EMAIL }}
+          DB_PASSWORD: ${{ secrets.DB_PASSWORD }}
+        run: |
+          cp -R sample_db deploy/sample_db
+          {
+            echo "DOMAIN=$DOMAIN"
+            echo "EMAIL=$DEPLOY_EMAIL"
+            echo "DB_PASSWORD=$DB_PASSWORD"
+            echo "GCP_PROJECT_ID=$GCP_PROJECT_ID"
+            echo "GCR_HOSTNAME=$GCR_HOSTNAME"
+            echo "REPO_NAME=$REPO_NAME"
+            echo "IMAGE_TAG=$IMAGE_TAG"
+            echo "BACKEND_URL=$BACKEND_URL"
+            echo "SAMPLE_DB_PASSWORD=postgres"
+          } > deploy/.env
+          chmod 600 deploy/.env
 
+      # The instance has no public SSH. Every connection goes through
+      # Identity-Aware Proxy and OS Login, with a short-lived SSH key.
       - name: Upload deployment files to instance
         run: |
-          gcloud compute scp --recurse deploy/* ${{ secrets.DEPLOY_INSTANCE_NAME }}:~/deploy/ --zone=${{ secrets.GCP_ZONE }}
-
-      - name: Upload dbt project to instance
-        run: |
-          gcloud compute scp --recurse sample_db/* ${{ secrets.DEPLOY_INSTANCE_NAME }}:~/deploy/sample_db/ --zone=${{ secrets.GCP_ZONE }}
-
-      - name: Set environment variables
-        uses: google-github-actions/ssh-compute@v0
-        with:
-          instance_name: ${{ secrets.DEPLOY_INSTANCE_NAME }}
-          zone: ${{ secrets.GCP_ZONE }}
-          ssh_private_key: ${{ secrets.DEPLOY_SSH_KEY }}
-          command: |
-            echo 'DOMAIN=${{ env.DOMAIN }}' > ~/deploy/.env
-            echo 'EMAIL=${{ secrets.DEPLOY_EMAIL }}' >> ~/deploy/.env
-            echo 'DB_PASSWORD=${{ secrets.DB_PASSWORD }}' >> ~/deploy/.env
-            echo 'GCP_PROJECT_ID=${{ env.GCP_PROJECT_ID }}' >> ~/deploy/.env
-            echo 'GCR_HOSTNAME=${{ env.GCR_HOSTNAME }}' >> ~/deploy/.env
-            echo 'REPO_NAME=${{ env.REPO_NAME }}' >> ~/deploy/.env
-            echo 'IMAGE_TAG=${{ env.IMAGE_TAG }}' >> ~/deploy/.env
-            echo 'BACKEND_URL=${{ env.BACKEND_URL }}' >> ~/deploy/.env
-            echo 'SAMPLE_DB_PASSWORD=postgres' >> ~/deploy/.env
+          tar -cz -C deploy . | gcloud compute ssh "$INSTANCE" --zone "$ZONE" \
+            --tunnel-through-iap --ssh-key-expire-after=1h --quiet \
+            --command "sudo rm -rf $DEPLOY_DIR && sudo mkdir -p $DEPLOY_DIR && sudo tar -xz -C $DEPLOY_DIR"
 
       - name: Deploy application
-        uses: google-github-actions/ssh-compute@v0
-        with:
-          instance_name: ${{ secrets.DEPLOY_INSTANCE_NAME }}
-          zone: ${{ secrets.GCP_ZONE }}
-          ssh_private_key: ${{ secrets.DEPLOY_SSH_KEY }}
-          command: |
-            cd ~/deploy && \
-            chmod +x ./deploy.sh && \
-            ./deploy.sh
-
-      - name: Verify Deployment
-        uses: google-github-actions/ssh-compute@v0
-        with:
-          instance_name: ${{ secrets.DEPLOY_INSTANCE_NAME }}
-          zone: ${{ secrets.GCP_ZONE }}
-          ssh_private_key: ${{ secrets.DEPLOY_SSH_KEY }}
-          command: |
-            cd ~/deploy && ./deploy.sh status
+        run: |
+          gcloud compute ssh "$INSTANCE" --zone "$ZONE" \
+            --tunnel-through-iap --ssh-key-expire-after=1h --quiet \
+            --command "cd $DEPLOY_DIR && sudo chmod +x ./deploy.sh && sudo ./deploy.sh && sudo ./deploy.sh status"
 
       - name: Cleanup old images
         if: success()
-        uses: google-github-actions/ssh-compute@v0
-        with:
-          instance_name: ${{ secrets.DEPLOY_INSTANCE_NAME }}
-          zone: ${{ secrets.GCP_ZONE }}
-          ssh_private_key: ${{ secrets.DEPLOY_SSH_KEY }}
-          command: |
-            docker system prune -af --filter 'until=168h' 
+        run: |
+          gcloud compute ssh "$INSTANCE" --zone "$ZONE" \
+            --tunnel-through-iap --ssh-key-expire-after=1h --quiet \
+            --command "sudo docker system prune -af --filter 'until=168h'"

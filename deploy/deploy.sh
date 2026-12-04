@@ -131,7 +131,10 @@ health_check() {
         local running_containers=$(docker-compose -f "$COMPOSE_FILE" ps -q | wc -l)
         local expected_containers=5  # frontend, backend, trove-db, sample-db, caddy
         
-        if [[ $running_containers -eq $expected_containers ]]; then
+        # Containers whose own healthcheck is failing or has not passed yet
+        local not_healthy=$(docker ps -q --filter health=unhealthy --filter health=starting | wc -l)
+        
+        if [[ $running_containers -eq $expected_containers && $not_healthy -eq 0 ]]; then
             # Check if services are responding
             if curl -f -s "http://localhost:80" > /dev/null 2>&1; then
                 log_success "All services are healthy and responding"

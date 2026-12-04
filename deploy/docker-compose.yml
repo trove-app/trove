@@ -1,5 +1,8 @@
 version: "3.8"
 
+# Fixed project name so the data volumes (deploy_*) are reused wherever this file lives
+name: deploy
+
 services:
   caddy:
     image: caddy:alpine
@@ -68,11 +71,15 @@ services:
         condition: service_healthy
     networks:
       - trove-network
+    # No --reload in the demo environment
+    command: ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000"]
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:8000/health"]
+      # The image has no curl, so use Python
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=5)"]
       interval: 30s
       timeout: 10s
       retries: 3
+      start_period: 30s
 
   frontend:
     image: ${GCR_HOSTNAME}/${GCP_PROJECT_ID}/${REPO_NAME}/trove-frontend:${IMAGE_TAG}
@@ -83,10 +90,12 @@ services:
     networks:
       - trove-network
     healthcheck:
-      test: ["CMD", "curl", "-f", "http://localhost:3000/"]
+      # The image has no curl, so use busybox wget
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:3000/"]
       interval: 30s
       timeout: 10s
       retries: 3
+      start_period: 30s
     env_file:
     - .env
 
