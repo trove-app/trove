@@ -58,6 +58,11 @@ class TableMetadata(BaseModel):
 # Include routers
 app.include_router(database_router.router)
 
+@app.get("/health")
+async def health():
+    """Liveness check used by the container healthcheck."""
+    return {"status": "ok"}
+
 @app.post("/api/v1/query")
 async def run_query(
     request: QueryRequest,
